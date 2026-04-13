@@ -1,0 +1,323 @@
+#!/usr/bin/env bash
+# shpiel — shpool session manager TUI
+
+export PATH="$HOME/.cargo/bin:$PATH"
+
+# ─── terminal state ──────────────────────────────────────────────────────────
+
+_CLEANED=0
+_STTY_SAVE=""
+
+# \033[?1049l  — exit alternate screen (safe no-op if not in alt screen)
+# \033[?25h    — show cursor
+cleanup() {
+    (( _CLEANED )) && return
+    _CLEANED=1
+    printf '\033[?1049l\033[?25h' >/dev/tty
+    [[ -n "$_STTY_SAVE" ]] && stty "$_STTY_SAVE" 2>/dev/null
+    printf '\n' >/dev/tty
+}
+
+setup_term() {
+    _STTY_SAVE=$(stty -g)
+    printf '\033[?1049h' >/dev/tty   # enter alternate screen
+    printf '\033[?25l'  >/dev/tty   # hide cursor
+    stty -echo -icanon min 1 time 0
+    trap cleanup EXIT INT TERM HUP
+}
+
+# temporarily tear down TUI, run "$@", then restore
+with_plain_term() {
+    printf '\033[?1049l\033[?25h' >/dev/tty
+    stty "$_STTY_SAVE" 2>/dev/null
+    "$@"
+    local rc=$?
+    printf '\033[?1049h\033[?25l' >/dev/tty
+    stty -echo -icanon min 1 time 0
+    return $rc
+}
+
+# ─── colours ─────────────────────────────────────────────────────────────────
+
+R=$'\033[0m'
+BOLD=$'\033[1m'
+DIM=$'\033[2m'
+REV=$'\033[7m'          # selection highlight
+CYAN=$'\033[1;36m'
+GREEN=$'\033[32m'
+YELLOW=$'\033[33m'
+RED=$'\033[31m'
+
+# ─── session data ─────────────────────────────────────────────────────────────
+
+SESSION_NAMES=()
+SESSION_STATUSES=()
+
+get_sessions() {
+    SESSION_NAMES=()
+    SESSION_STATUSES=()
+
+    local raw
+    raw=$(shpool list 2>/dev/null) || { SESSION_NAMES=(); return; }
+
+    # skip header line, parse NAME and STATUS columns
+    while IFS= read -r line; do
+        [[ -z "$line" ]] && continue
+        local name status
+        name=$(awk '{print $1}' <<< "$line")
+        status=$(awk '{print $2}' <<< "$line")
+        [[ -z "$name" ]] && continue
+        SESSION_NAMES+=("$name")
+        SESSION_STATUSES+=("${status:-?}")
+    done < <(tail -n +2 <<< "$raw")
+}
+
+# ─── keyboard input ───────────────────────────────────────────────────────────
+
+KEY=""   # set by read_key
+
+read_key() {
+    local key seq
+    IFS= read -r -s -n1 key </dev/tty
+
+    if [[ $key == $'\x1b' ]]; then
+        IFS= read -r -s -n2 -t 0.15 seq </dev/tty 2>/dev/null || true
+        case "$seq" in
+            '[A') key=UP   ;;
+            '[B') key=DOWN ;;
+            '[C') key=RIGHT ;;
+            '[D') key=LEFT  ;;
+            '[5') key=PGUP; IFS= read -r -s -n1 -t 0.1 _ </dev/tty 2>/dev/null || true ;;
+            '[6') key=PGDN; IFS= read -r -s -n1 -t 0.1 _ </dev/tty 2>/dev/null || true ;;
+            '[1~') key=HOME ;;
+            '[4~') key=END  ;;
+            *)     key=ESC  ;;
+        esac
+    fi
+
+    KEY="$key"
+}
+
+# ─── status colour ────────────────────────────────────────────────────────────
+
+status_color() {
+    case "${1,,}" in
+        attached)   printf '%s' "$GREEN"  ;;
+        unattached) printf '%s' "$YELLOW" ;;
+        *)          printf '%s' "$DIM"    ;;
+    esac
+}
+
+# ─── drawing ──────────────────────────────────────────────────────────────────
+
+STATUS_MSG=""   # transient message shown on status bar
+STATUS_ERR=0    # 1 = red, 0 = normal
+
+draw() {
+    local sel=$1
+    local rows cols
+    rows=$(tput lines)
+    cols=$(tput cols)
+
+    local title="  shpiel — shpool session manager"
+    local num=${#SESSION_NAMES[@]}
+
+    # usable rows between header (2 rows) and footer (3 rows)
+    local body_rows=$(( rows - 5 ))
+    (( body_rows < 1 )) && body_rows=1
+
+    # scrolling window
+    local scroll=0
+    if (( num > body_rows && sel >= scroll + body_rows )); then
+        scroll=$(( sel - body_rows + 1 ))
+    fi
+
+    tput cup 0 0
+    tput ed   # clear to end of screen
+
+    # ── title ─────────────────────────────────────────────────────────────
+    printf '%s%s%s\n' "$CYAN" "$title" "$R"
+    printf '%s%s%s\n' "$DIM" "$(printf '─%.0s' $(seq 1 "$cols"))" "$R"
+
+    # ── body ──────────────────────────────────────────────────────────────
+    if (( num == 0 )); then
+        tput cup 3 0
+        printf '  %sNo sessions. Press %sn%s to create one.%s' "$DIM" "$R" "$DIM" "$R"
+    else
+        local i
+        for (( i = scroll; i < num && i < scroll + body_rows; i++ )); do
+            local row=$(( 2 + i - scroll ))
+            local name="${SESSION_NAMES[$i]}"
+            local st="${SESSION_STATUSES[$i]}"
+            local sc; sc=$(status_color "$st")
+
+            tput cup "$row" 0
+            if (( i == sel )); then
+                # pad to full width so reverse-video fills the line
+                local label
+                label=$(printf '  ▶ %-20s  %s%-12s%s' "$name" "" "$st" "")
+                printf '%s%-*s%s' "$REV" "$cols" "$label" "$R"
+            else
+                printf '    %-20s  %s%-12s%s' "$name" "$sc" "$st" "$R"
+            fi
+        done
+    fi
+
+    # ── footer ────────────────────────────────────────────────────────────
+    tput cup $(( rows - 3 )) 0
+    printf '%s%s%s' "$DIM" "$(printf '─%.0s' $(seq 1 "$cols"))" "$R"
+
+    tput cup $(( rows - 2 )) 0
+    printf '%s enter%s attach  %sn%s new  %sd%s delete  %sr%s refresh  %sq%s quit' \
+        "$DIM" "$R" "$DIM" "$R" "$DIM" "$R" "$DIM" "$R" "$DIM" "$R"
+
+    tput cup $(( rows - 1 )) 0
+    if [[ -n "$STATUS_MSG" ]]; then
+        if (( STATUS_ERR )); then
+            printf '%s  %s%s' "$RED" "$STATUS_MSG" "$R"
+        else
+            printf '%s  %s%s' "$DIM" "$STATUS_MSG" "$R"
+        fi
+    else
+        printf '%s  %d session%s%s' "$DIM" "$num" "$( (( num == 1 )) && printf '' || printf 's')" "$R"
+    fi
+}
+
+# ─── actions ──────────────────────────────────────────────────────────────────
+
+PROMPT_RESULT=""
+
+prompt_line() {
+    local msg=$1
+    local rows; rows=$(tput lines)
+    # write all terminal control to /dev/tty so it isn't captured by $()
+    tput cup $(( rows - 1 )) 0 >/dev/tty
+    tput el                    >/dev/tty
+    tput cnorm                 >/dev/tty
+    # restore canonical + echo so the user can type a line normally
+    stty "$_STTY_SAVE" 2>/dev/null
+    printf '  %s' "$msg" >/dev/tty
+    IFS= read -r PROMPT_RESULT </dev/tty
+    stty -echo -icanon min 1 time 0
+    tput civis >/dev/tty
+}
+
+do_attach() {
+    local name=$1
+    STATUS_MSG=""
+    with_plain_term shpool attach "$name" || true
+}
+
+do_new() {
+    prompt_line "New session name: "
+    local name="$PROMPT_RESULT"
+    [[ -z "$name" ]] && return
+
+    # shpool attach creates the session if it doesn't exist
+    if with_plain_term shpool attach "$name"; then
+        STATUS_MSG="Detached from '$name'."
+    else
+        STATUS_MSG="Could not attach to '$name'."
+        STATUS_ERR=1
+    fi
+}
+
+do_delete() {
+    local name=$1
+    [[ -z "$name" ]] && return
+
+    local rows; rows=$(tput lines)
+    tput cup $(( rows - 1 )) 0
+    tput el
+    printf '  Kill session %s%s%s? [y/N] ' "$RED" "$name" "$R"
+
+    local confirm
+    IFS= read -r -s -n1 confirm
+    if [[ "$confirm" == 'y' || "$confirm" == 'Y' ]]; then
+        if shpool kill "$name" 2>/dev/null; then
+            STATUS_MSG="Killed '$name'."
+            STATUS_ERR=0
+        else
+            STATUS_MSG="Failed to kill '$name'."
+            STATUS_ERR=1
+        fi
+    else
+        STATUS_MSG=""
+    fi
+}
+
+# ─── main loop ────────────────────────────────────────────────────────────────
+
+SEL=0
+
+main() {
+    setup_term
+    get_sessions
+
+    while true; do
+        local num=${#SESSION_NAMES[@]}
+
+        # keep SEL in bounds
+        (( num == 0 )) && SEL=0
+        (( num > 0 && SEL >= num )) && SEL=$(( num - 1 ))
+
+        draw "$SEL"
+        STATUS_MSG=""
+        STATUS_ERR=0
+
+        read_key
+        case "$KEY" in
+            UP|k)
+                (( SEL > 0 )) && (( SEL-- )) || true
+                ;;
+            DOWN|j)
+                (( num > 0 && SEL < num - 1 )) && (( SEL++ )) || true
+                ;;
+            HOME|g)
+                SEL=0
+                ;;
+            END|G)
+                (( num > 0 )) && SEL=$(( num - 1 )) || true
+                ;;
+            PGUP)
+                local rows; rows=$(tput lines)
+                local page=$(( rows - 5 ))
+                SEL=$(( SEL - page ))
+                (( SEL < 0 )) && SEL=0 || true
+                ;;
+            PGDN)
+                local rows; rows=$(tput lines)
+                local page=$(( rows - 5 ))
+                SEL=$(( SEL + page ))
+                (( num > 0 && SEL >= num )) && SEL=$(( num - 1 )) || true
+                ;;
+            '')  # Enter
+                if (( num > 0 )); then
+                    do_attach "${SESSION_NAMES[$SEL]}"
+                    get_sessions
+                    STATUS_MSG="Detached."
+                fi
+                ;;
+            n|N)
+                do_new
+                get_sessions
+                SEL=0
+                ;;
+            d|D|x)
+                if (( num > 0 )); then
+                    do_delete "${SESSION_NAMES[$SEL]}"
+                    get_sessions
+                fi
+                ;;
+            r|R)
+                get_sessions
+                STATUS_MSG="Refreshed."
+                ;;
+            q|Q|ESC)
+                break
+                ;;
+        esac
+    done
+}
+
+main
