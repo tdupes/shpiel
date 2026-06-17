@@ -13,7 +13,11 @@ _STTY_SAVE=""
 cleanup() {
     (( _CLEANED )) && return
     _CLEANED=1
+    # drain stray input (e.g. extra ESC bytes from rapid keypresses) so they
+    # don't leak to the parent shell's readline after we exit
+    while IFS= read -r -s -n1 -t 0 _ </dev/tty 2>/dev/null; do :; done
     printf '\033[?1049l\033[?25h' >/dev/tty
+    tput cnorm >/dev/tty 2>/dev/null
     [[ -n "$_STTY_SAVE" ]] && stty "$_STTY_SAVE" 2>/dev/null
     printf '\n' >/dev/tty
 }
@@ -24,6 +28,8 @@ setup_term() {
     printf '\033[?25l'  >/dev/tty   # hide cursor
     stty -echo -icanon min 1 time 0
     trap cleanup EXIT INT TERM HUP
+    trap update_size WINCH
+    update_size
 }
 
 # temporarily tear down TUI, run "$@", then restore
@@ -98,13 +104,27 @@ read_key() {
     KEY="$key"
 }
 
+# ─── terminal size (cached; updated on SIGWINCH) ─────────────────────────────
+
+_ROWS=24
+_COLS=80
+_SEP=""
+_SEP_COLS=0
+
+update_size() {
+    _ROWS=$(tput lines)
+    _COLS=$(tput cols)
+}
+
 # ─── status colour ────────────────────────────────────────────────────────────
+
+_SC=""  # set by status_color; avoids a subshell on every call
 
 status_color() {
     case "${1,,}" in
-        attached)   printf '%s' "$GREEN"  ;;
-        unattached) printf '%s' "$YELLOW" ;;
-        *)          printf '%s' "$DIM"    ;;
+        attached)   _SC="$GREEN"  ;;
+        unattached) _SC="$YELLOW" ;;
+        *)          _SC="$DIM"    ;;
     esac
 }
 
@@ -115,91 +135,127 @@ STATUS_ERR=0    # 1 = red, 0 = normal
 
 draw() {
     local sel=$1
-    local rows cols
-    rows=$(tput lines)
-    cols=$(tput cols)
+    local rows=$_ROWS cols=$_COLS
+
+    # Rebuild separator only when terminal width changes
+    if (( cols != _SEP_COLS )); then
+        _SEP=$(printf '─%.0s' $(seq 1 "$cols"))
+        _SEP_COLS=$cols
+    fi
 
     local title="  shpiel — shpool session manager"
     local num=${#SESSION_NAMES[@]}
 
-    # usable rows between header (2 rows) and footer (3 rows)
     local body_rows=$(( rows - 5 ))
     (( body_rows < 1 )) && body_rows=1
 
-    # scrolling window
     local scroll=0
     if (( num > body_rows && sel >= scroll + body_rows )); then
         scroll=$(( sel - body_rows + 1 ))
     fi
 
-    tput cup 0 0
-    tput ed   # clear to end of screen
-
-    # ── title ─────────────────────────────────────────────────────────────
-    printf '%s%s%s\n' "$CYAN" "$title" "$R"
-    printf '%s%s%s\n' "$DIM" "$(printf '─%.0s' $(seq 1 "$cols"))" "$R"
+    # Build entire frame in a buffer; emit in one write to avoid a visible
+    # blank frame between the clear and the repainted content.
+    local buf cur line
+    buf=$'\033[H\033[J'
+    buf+="${CYAN}${title}${R}"$'\n'
+    buf+="${DIM}${_SEP}${R}"$'\n'
 
     # ── body ──────────────────────────────────────────────────────────────
     if (( num == 0 )); then
-        tput cup 3 0
-        printf '  %sNo sessions. Press %sn%s to create one.%s' "$DIM" "$R" "$DIM" "$R"
+        buf+=$'\033[4;1H'
+        buf+="  ${DIM}No sessions. Press ${R}n${DIM} to create one.${R}"
     else
         local i
         for (( i = scroll; i < num && i < scroll + body_rows; i++ )); do
-            local row=$(( 2 + i - scroll ))
+            local row=$(( 3 + i - scroll ))
             local name="${SESSION_NAMES[$i]}"
             local st="${SESSION_STATUSES[$i]}"
-            local sc; sc=$(status_color "$st")
 
-            tput cup "$row" 0
+            printf -v cur '\033[%d;1H' "$row"
             if (( i == sel )); then
-                # pad to full width so reverse-video fills the line
-                local label
-                label=$(printf '  ▶ %-20s  %s%-12s%s' "$name" "" "$st" "")
-                printf '%s%-*s%s' "$REV" "$cols" "$label" "$R"
+                printf -v line '  ▶ %-20s  %-12s' "$name" "$st"
+                printf -v line '%s%-*s%s' "$REV" "$cols" "$line" "$R"
             else
-                printf '    %-20s  %s%-12s%s' "$name" "$sc" "$st" "$R"
+                status_color "$st"
+                printf -v line '    %-20s  %s%-12s%s' "$name" "$_SC" "$st" "$R"
             fi
+            buf+="${cur}${line}"
         done
     fi
 
     # ── footer ────────────────────────────────────────────────────────────
-    tput cup $(( rows - 3 )) 0
-    printf '%s%s%s' "$DIM" "$(printf '─%.0s' $(seq 1 "$cols"))" "$R"
+    printf -v cur '\033[%d;1H' $(( rows - 2 ))
+    buf+="${cur}${DIM}${_SEP}${R}"
 
-    tput cup $(( rows - 2 )) 0
-    printf '%s enter%s attach  %sn%s new  %sd%s delete  %sr%s refresh  %sq%s quit' \
+    printf -v cur '\033[%d;1H' $(( rows - 1 ))
+    printf -v line '%s enter%s attach  %sn%s new  %sd%s delete  %sr%s refresh  %sq%s quit' \
         "$DIM" "$R" "$DIM" "$R" "$DIM" "$R" "$DIM" "$R" "$DIM" "$R"
+    buf+="${cur}${line}"
 
-    tput cup $(( rows - 1 )) 0
+    printf -v cur '\033[%d;1H' "$rows"
+    buf+="$cur"
     if [[ -n "$STATUS_MSG" ]]; then
         if (( STATUS_ERR )); then
-            printf '%s  %s%s' "$RED" "$STATUS_MSG" "$R"
+            printf -v line '%s  %s%s' "$RED" "$STATUS_MSG" "$R"
         else
-            printf '%s  %s%s' "$DIM" "$STATUS_MSG" "$R"
+            printf -v line '%s  %s%s' "$DIM" "$STATUS_MSG" "$R"
         fi
     else
-        printf '%s  %d session%s%s' "$DIM" "$num" "$( (( num == 1 )) && printf '' || printf 's')" "$R"
+        local plural; (( num == 1 )) && plural='' || plural='s'
+        printf -v line '%s  %d session%s%s' "$DIM" "$num" "$plural" "$R"
     fi
+    buf+="$line"
+
+    printf '%s' "$buf" >/dev/tty
 }
 
 # ─── actions ──────────────────────────────────────────────────────────────────
 
 PROMPT_RESULT=""
+PROMPT_CANCELLED=0
 
 prompt_line() {
     local msg=$1
-    local rows; rows=$(tput lines)
-    # write all terminal control to /dev/tty so it isn't captured by $()
-    tput cup $(( rows - 1 )) 0 >/dev/tty
-    tput el                    >/dev/tty
-    tput cnorm                 >/dev/tty
-    # restore canonical + echo so the user can type a line normally
-    stty "$_STTY_SAVE" 2>/dev/null
-    printf '  %s' "$msg" >/dev/tty
-    IFS= read -r PROMPT_RESULT </dev/tty
-    stty -echo -icanon min 1 time 0
-    tput civis >/dev/tty
+    PROMPT_RESULT=""
+    PROMPT_CANCELLED=0
+
+    # Show cursor and clear the status line
+    printf '\033[%d;1H\033[K\033[?25h  %s' "$_ROWS" "$msg" >/dev/tty
+
+    # Read character by character while staying in raw mode, so the terminal
+    # never echoes ESC as ^[ and we control exactly what gets displayed.
+    local char seq
+    while true; do
+        IFS= read -r -s -n1 char </dev/tty
+        case "$char" in
+            $'\x1b')
+                # Peek for a following escape sequence (arrow keys, etc.)
+                IFS= read -r -s -n2 -t 0.1 seq </dev/tty 2>/dev/null || true
+                if [[ -z "$seq" ]]; then
+                    PROMPT_CANCELLED=1
+                    break
+                fi
+                # Ignore escape sequences (arrow keys, etc.) — consume any
+                # trailing byte for 3-byte sequences like \x1b[A
+                continue
+                ;;
+            $'\r'|$'\n'|'')
+                break
+                ;;
+            $'\x7f'|$'\x08')  # Backspace / Delete
+                [[ -n "$PROMPT_RESULT" ]] && PROMPT_RESULT="${PROMPT_RESULT%?}"
+                ;;
+            *)
+                # Skip other control characters
+                [[ "$char" < $'\x20' ]] && continue
+                PROMPT_RESULT+="$char"
+                ;;
+        esac
+        printf '\033[%d;1H\033[K  %s%s' "$_ROWS" "$msg" "$PROMPT_RESULT" >/dev/tty
+    done
+
+    printf '\033[?25l' >/dev/tty  # hide cursor
 }
 
 do_attach() {
@@ -210,6 +266,7 @@ do_attach() {
 
 do_new() {
     prompt_line "New session name: "
+    (( PROMPT_CANCELLED )) && return
     local name="$PROMPT_RESULT"
     [[ -z "$name" ]] && return
 
